@@ -315,7 +315,7 @@
         try {
             const [services, specialists, sources] = await Promise.all([
                 q(sb.from('services').select('id,name,category,base_price,duration_minutes,sessions_min,sessions_max,sessions_note,active').eq('active', true).order('category').order('name')),
-                q(sb.from('specialists').select('id,name,specialty,active').eq('active', true).order('name')),
+                q(sb.from('specialists').select('id,name,specialty,phone,active').eq('active', true).order('name')),
                 q(sb.from('patient_sources').select('id,name').eq('active', true).order('name'))
             ]);
             state.services = services || [];
@@ -1798,7 +1798,8 @@
         const filterOpts = [['activos', 'En proceso'], ['todos', 'Todos'], ...RENTA_STATUSES.map(s => [s, s])]
             .map(([v, l]) => `<option value="${esc(v)}" ${v === f ? 'selected' : ''}>${esc(l)}</option>`).join('');
 
-        view.innerHTML = `<div class="toolbar"><h2>Interesados en rentar</h2>
+        view.innerHTML = `<div class="card" id="renta-calc"></div>
+            <div class="toolbar"><h2>Interesados en rentar</h2>
             <button class="btn btn-ghost btn-sm" data-act="reload">Actualizar</button></div>
             <p class="muted small">Doctores que dejaron sus datos en la página de renta del consultorio.</p>
             <div class="kpis">
@@ -1810,6 +1811,7 @@
             <div class="field" style="max-width:260px"><label for="renta-filter">Mostrar</label><select id="renta-filter">${filterOpts}</select></div>
             <div id="renta-list">${shown.length ? shown.map(rentaCard).join('') : '<div class="empty">No hay interesados en esta lista.</div>'}</div>`;
 
+        mountRentCalc($('#renta-calc', view));
         $('#renta-filter', view).addEventListener('change', ev => { state.rentaFilter = ev.target.value; go('renta'); });
         $$('select[data-status]', view).forEach(sel => sel.addEventListener('change', async () => {
             sel.disabled = true;
@@ -1824,6 +1826,482 @@
             reload: () => go('renta'),
             notes: btn => rentaNotesModal(byId[btn.dataset.id])
         });
+    }
+
+    // ---------- Calculadora de horas de renta ----------
+    // Trae las rentas de la agenda, registra entradas y salidas y cobra proporcional al minuto.
+    // Solo lee la agenda: los ajustes se guardan como borrador en este dispositivo, uno por especialista y mes.
+    // Precios y horas publicados en /renta/; si cambian allá, hay que cambiarlos aquí.
+    const RENT_PLANS = {
+        suelta: { label: 'Hora suelta · $200 por hora', rate: 200 },
+        p30: { label: 'Paquete 30 horas', hours: 30, fees: 'Primeros 3 meses $3,300; después $4,500.' },
+        p40: { label: 'Paquete 40 horas', hours: 40, fees: 'Primeros 3 meses $4,400; después $5,200.' },
+        otra: { label: 'Otra tarifa por hora' }
+    };
+    const RENT_EXTRA_RATE = 200;
+    const CALC_KEY = 'ea_renta_calc';
+    const CALC_CURRENT = 'ea_renta_calc_actual';
+    const RENT_BILLABLE = ['Solicitud nueva', 'Pendiente de confirmar', 'Confirmada', 'Atendida'];
+    const CALC_BUSY = 'Primero registra la salida de quien está usando el consultorio.';
+
+    const nowTimeMX = () => new Intl.DateTimeFormat('en-GB', { timeZone: TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date());
+    const calcRow = kind => ({ kind, date: todayMX(), from: '', to: '', h: '', m: '' });
+    const calcKey = (spec, month) => CALC_KEY + ':' + (spec ? spec + ':' + month : 'libre');
+    const calcPrefKey = spec => CALC_KEY + ':datos:' + spec;
+
+    function calcParse(key) {
+        try { return JSON.parse(storeGet(key)) || null; } catch (e) { return null; }
+    }
+
+    // Un mes nuevo hereda la forma de cobro y el WhatsApp de la especialista
+    function calcNew(spec = '', month = todayMX().slice(0, 7)) {
+        return Object.assign({
+            spec, month, who: '', phone: '', plan: 'suelta', custom: '', limit: '', extra: String(RENT_EXTRA_RATE), fee: '',
+            skip: [], rows: spec ? [] : [calcRow('range')]
+        }, spec ? calcParse(calcPrefKey(spec)) : null);
+    }
+
+    function calcLoad(spec, month) {
+        const c = calcParse(calcKey(spec, month));
+        return c && Array.isArray(c.rows) ? Object.assign(calcNew(spec, month), c) : calcNew(spec, month);
+    }
+
+    const calcNum = v => { const n = parseFloat(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+    const calcEdited = r => r.date !== r.pd || r.from !== r.pf || r.to !== r.pt;
+
+    function fmtMins(t) {
+        const h = Math.floor(t / 60), m = t % 60;
+        return h && m ? `${h} h ${m} min` : h ? `${h} h` : `${m} min`;
+    }
+
+    function fmtClock(t) {
+        const h = Number(t.slice(0, 2));
+        return `${h % 12 || 12}:${t.slice(3, 5)} ${h < 12 ? 'a.m.' : 'p.m.'}`;
+    }
+
+    const calcDay = iso => fmtDate(iso, { weekday: 'short', day: 'numeric', month: 'short', year: undefined });
+
+    // Lo registrado con el reloj o corregido a mano manda sobre la agenda
+    const calcKept = r => !!r.live || !!r.clocked || calcEdited(r);
+
+    // Renta de hoy que todavía no empieza: se muestra para poder marcar la entrada, pero no se cobra
+    const calcWaiting = r => !!r.id && !calcKept(r) && r.date === todayMX() && toMin(nowTimeMX()) < toMin(r.pf);
+
+    // Salida menor que entrada = terminó al día siguiente
+    const spanMins = (from, to) => (toMin(to) - toMin(from) + 1440) % 1440;
+
+    // Minutos de un renglón; null si está incompleto
+    function calcMinutes(r) {
+        if (r.kind === 'dur') return Math.round(calcNum(r.h) * 60 + calcNum(r.m)) || null;
+        if (!r.from || !r.to || r.from === r.to || calcWaiting(r)) return null;
+        return spanMins(r.from, r.to);
+    }
+
+    // Paquete: las horas ya van en la mensualidad, solo se cobra lo que rebasa el paquete.
+    // Por hora: el extra es lo que rebasa el total apartado o, si no se anotó, lo que cada renta rebasó en la agenda.
+    function calcTotals(c) {
+        const plan = RENT_PLANS[c.plan] || RENT_PLANS.suelta;
+        const pack = !!plan.hours;
+        const mins = c.rows.map(calcMinutes);
+        const total = mins.reduce((a, b) => a + (b || 0), 0);
+        const rate = plan.rate || (pack ? 0 : calcNum(c.custom));
+        const limit = Math.round((pack ? plan.hours : calcNum(c.limit)) * 60);
+        const rowOver = c.rows.map((r, i) => (!limit && r.plan ? Math.max(0, (mins[i] || 0) - r.plan) : 0));
+        const over = limit ? Math.max(0, total - limit) : rowOver.reduce((a, b) => a + b, 0);
+        const normal = total - over;
+        const cents = (m, r) => Math.round(m * r * 100 / 60) / 100;
+        const normalAmt = pack ? calcNum(c.fee) : cents(normal, rate);
+        const overAmt = cents(over, calcNum(c.extra));
+        return { plan, pack, mins, rowOver, total, rate, limit, over, normal, normalAmt, overAmt, amount: normalAmt + overAmt };
+    }
+
+    function calcSummary(c) {
+        const t = calcTotals(c);
+        const spec = state.specialists.find(s => s.id === c.spec);
+        const who = spec ? spec.name : c.who.trim();
+        const lines = c.rows.map((r, i) => {
+            if (!t.mins[i]) return '';
+            return `• ${r.date ? calcDay(r.date) + ': ' : ''}${r.kind === 'range' ? `${fmtClock(r.from)} a ${fmtClock(r.to)} = ` : ''}${fmtMins(t.mins[i])}${t.rowOver[i] ? ` (${fmtMins(t.rowOver[i])} extra)` : ''}`;
+        }).filter(Boolean);
+        const hi = `Hola${who ? ', ' + who : ''}. Te comparto la cuenta de `;
+        // Sin horas todavía: se cobra la mensualidad por adelantado
+        const out = t.total ? [hi + 'tus horas en el consultorio:', '', ...lines, '', `Tiempo total: ${fmtMins(t.total)}`] : [hi + 'tu renta del consultorio:', ''];
+        if (t.pack) {
+            out.push(!t.total ? t.plan.label : `${t.plan.label}: ${t.total < t.limit ? `te quedan ${fmtMins(t.limit - t.total)}` : 'ya usaste todas tus horas'}`);
+            if (t.normalAmt) out.push(`Mensualidad: ${money(t.normalAmt)}`);
+        } else out.push(`${t.over ? fmtMins(t.normal) + ' a ' : 'Tarifa: '}${money(t.rate)} por hora${t.over ? ` = ${money(t.normalAmt)}` : ''}`);
+        if (t.over) out.push(`Tiempo extra: ${fmtMins(t.over)} a ${money(calcNum(c.extra))} por hora = ${money(t.overAmt)}`);
+        out.push(t.amount ? `*Total a pagar: ${money(t.amount)}*` : '*Sin horas extra por pagar.*');
+        return out.join('\n');
+    }
+
+    // Junta las rentas de la agenda con el borrador: respeta lo corregido o quitado a mano y saca lo que se canceló
+    function calcMerge(c, agenda) {
+        const today = todayMX(), now = toMin(nowTimeMX());
+        const found = agenda.filter(a => a.kind === 'cita' && !a.patient_id && a.specialist_id === c.spec
+            && String(a.service_name).startsWith('Renta') && RENT_BILLABLE.includes(a.status) && !c.skip.includes(a.item_id)
+            && (a.day < today || (a.day === today && toMin(a.start_time) <= now + 60)));
+        const old = Object.fromEntries(c.rows.filter(r => r.id).map(r => [r.id, r]));
+        const ids = new Set(found.map(a => a.item_id));
+        const fromAgenda = found.map(a => {
+            const pf = fmtTime(a.start_time), pt = fmtTime(a.end_time), prev = old[a.item_id];
+            // Se revisa contra lo apartado antes, por si la agenda cambió después
+            const keep = prev && calcKept(prev);
+            const planned = { pd: a.day, pf, pt, plan: spanMins(pf, pt), unconfirmed: a.status === 'Pendiente de confirmar', gone: false };
+            return Object.assign(keep ? prev : Object.assign(calcRow('range'), { id: a.item_id, date: a.day, from: pf, to: pt }), planned);
+        });
+        const rest = c.rows.filter(r => !ids.has(r.id) && (!r.id || calcKept(r)));
+        // Corregida a mano pero ya cancelada o movida en la agenda: se conserva con aviso
+        rest.forEach(r => { if (r.id) r.gone = true; });
+        c.rows = [...fromAgenda, ...rest].sort((a, b) => (a.date + a.from).localeCompare(b.date + b.from));
+        return found.length;
+    }
+
+    function mountRentCalc(box) {
+        let cur = calcParse(CALC_CURRENT) || {};
+        if (!state.specialists.some(s => s.id === cur.spec)) cur = {};
+        let c = calcLoad(cur.spec || '', cur.month || todayMX().slice(0, 7));
+        let msg = '', req = 0, undo = null;
+        const open = new Set(); // renglones abiertos para editar
+        let more = false, waiting = 0;
+
+        const save = () => {
+            storeSet(calcKey(c.spec, c.month), JSON.stringify(c));
+            storeSet(CALC_CURRENT, JSON.stringify({ spec: c.spec, month: c.month }));
+            if (c.spec) storeSet(calcPrefKey(c.spec), JSON.stringify({ phone: c.phone, plan: c.plan, custom: c.custom, extra: c.extra }));
+        };
+        const liveRow = () => c.rows.find(r => r.live);
+        const keepUndo = text => { undo = { text, data: JSON.stringify(c) }; };
+
+        async function sync() {
+            if (!c.spec) return;
+            const mine = ++req, target = c;
+            msg = 'Buscando sus rentas en la agenda…'; draw();
+            try {
+                const [y, mo] = c.month.split('-').map(Number);
+                const last = new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10);
+                const rows = await rpc('get_calendar_range', { p_from: c.month + '-01', p_to: last });
+                if (mine !== req || target !== c) return;
+                const n = calcMerge(c, rows || []);
+                msg = n ? `${n === 1 ? '1 renta' : n + ' rentas'} de la agenda. Si se pasó de su hora, toca Editar.` : 'No tiene rentas en la agenda este mes hasta hoy. Puedes agregar tiempos a mano.';
+                save();
+            } catch (e) {
+                if (mine !== req || target !== c) return;
+                msg = 'No se pudo leer la agenda: ' + errMsg(e);
+            }
+            if (box.isConnected) draw();
+        }
+
+        function switchTo(spec, month) {
+            if (liveRow()) { toast(CALC_BUSY, 'error'); draw(); return; }
+            save();
+            req++; msg = ''; undo = null; open.clear();
+            c = calcLoad(spec, month);
+            save();
+            if (spec) sync(); else draw();
+        }
+
+        function clock() {
+            const now = nowTimeMX(), live = liveRow();
+            undo = null;
+            if (live) {
+                if (Date.now() - live.live >= 86400000) {
+                    open.add(live);
+                    toast('Pasó más de un día desde la entrada. Anota a mano la hora de salida.', 'error');
+                } else live.to = now;
+                delete live.live;
+            } else {
+                const today = todayMX();
+                // Si tiene una renta de hoy cerca de esta hora, la entrada se registra en esa
+                const near = c.rows.filter(r => r.id && !calcKept(r) && r.date === today
+                    && toMin(now) >= toMin(r.pf) - 60 && toMin(now) < toMin(r.pf) + r.plan)
+                    .sort((a, b) => Math.abs(toMin(a.pf) - toMin(now)) - Math.abs(toMin(b.pf) - toMin(now)))[0];
+                let row = near || c.rows.find(r => !r.id && r.kind === 'range' && !r.from && !r.to);
+                if (!row) { row = calcRow('range'); c.rows.push(row); }
+                open.delete(row);
+                Object.assign(row, { date: today, from: now, to: '', live: Date.now(), clocked: true });
+            }
+            save(); draw();
+        }
+
+        // Entrada marcada por error: la renta de la agenda vuelve a su horario y lo demás se quita
+        function unclock() {
+            const live = liveRow();
+            if (!live) return;
+            if (live.id) { Object.assign(live, { date: live.pd, from: live.pf, to: live.pt }); delete live.live; delete live.clocked; }
+            else {
+                c.rows = c.rows.filter(r => r !== live);
+                if (!c.rows.length && !c.spec) c.rows.push(calcRow('range'));
+            }
+            save(); draw();
+        }
+
+        function rowHtml(r, i) {
+            const n = i + 1;
+            const del = `<button class="close-x" type="button" data-del="${i}" aria-label="Quitar tiempo ${n}">×</button>`;
+            if (r.live || ((calcMinutes(r) || calcWaiting(r)) && !open.has(r))) {
+                const when = r.kind === 'range' ? `${fmtClock(r.from)} a ${r.live ? '…' : fmtClock(r.to)}` : 'Tiempo anotado';
+                return `<div class="calc-line" role="group" aria-label="Tiempo ${n}">
+                    <div><b>${r.date ? esc(calcDay(r.date)) : 'Sin fecha'}</b><span>${when}</span></div>
+                    <div class="calc-sub" data-sub="${i}"></div>
+                    ${r.live ? '' : `<button class="btn btn-ghost btn-sm" type="button" data-edit="${i}" aria-label="Editar tiempo ${n}">Editar</button>${del}`}</div>`;
+            }
+            const inp = (k, label, attrs) => `<div><label for="rc-${k}-${i}">${label}</label><input id="rc-${k}-${i}" data-i="${i}" data-k="${k}" value="${esc(r[k])}" ${attrs}></div>`;
+            return `<div class="calc-row" role="group" aria-label="Tiempo ${n}">
+                ${inp('date', 'Fecha', 'type="date"')}
+                ${r.kind === 'range'
+                    ? inp('from', 'Entrada', 'type="time"') + inp('to', 'Salida', 'type="time"')
+                    : inp('h', 'Horas', 'type="number" min="0" step="1" inputmode="numeric" placeholder="0"') + inp('m', 'Minutos', 'type="number" min="0" step="1" inputmode="numeric" placeholder="0"')}
+                <div class="calc-sub" data-sub="${i}"></div>
+                <div class="calc-tools">
+                    ${r.kind === 'range' ? `<span class="small">Salió después:</span>${[5, 15, 30].map(m => `<button class="btn btn-ghost btn-sm" type="button" data-plus="${m}" data-i="${i}" aria-label="Sumar ${m} minutos a la salida">+${m} min</button>`).join('')}` : ''}
+                    <button class="btn btn-sm" type="button" data-done="${i}">Listo</button>${del}</div></div>`;
+        }
+
+        function tick() {
+            const live = liveRow(), el = $('#rc-live', box);
+            if (live && el) el.textContent = `En uso desde las ${fmtClock(live.from)} · lleva ${fmtMins(Math.max(0, Math.floor((Date.now() - live.live) / 60000)))}`;
+            // Cuando llega la hora de una renta de hoy, empieza a sumarse sola
+            if (waiting !== c.rows.filter(calcWaiting).length) totals();
+        }
+
+        function totals() {
+            const t = calcTotals(c);
+            waiting = c.rows.filter(calcWaiting).length;
+            t.mins.forEach((m, i) => {
+                const r = c.rows[i];
+                const hints = [];
+                if (m && r.kind === 'range' && r.to < r.from) hints.push('salió al día siguiente');
+                if (m && r.plan && m > r.plan) hints.push(`se pasó ${fmtMins(m - r.plan)}`);
+                if (m && r.plan && m < r.plan) hints.push(`apartó ${fmtMins(r.plan)}`);
+                if (r.gone) hints.push('ya no está en la agenda');
+                else if (r.unconfirmed) hints.push('por confirmar');
+                $(`[data-sub="${i}"]`, box).innerHTML = (m ? `<strong>${fmtMins(m)}</strong>` : `<span>${r.live ? 'En uso ahora' : calcWaiting(r) ? 'Aún no empieza' : 'Falta completar'}</span>`)
+                    + hints.map(h => `<span>${h}</span>`).join('');
+                const done = $(`[data-done="${i}"]`, box);
+                if (done) done.disabled = !m && !calcWaiting(r);
+            });
+            const pending = c.rows.filter((r, i) => !t.mins[i] && !r.live && !calcWaiting(r) && (r.from || r.to || r.id)).length;
+            const notes = [];
+            if (!t.pack && !t.rate) notes.push('Escribe la tarifa por hora para calcular el monto.');
+            if (pending) notes.push(pending === 1 ? 'Hay 1 tiempo sin completar; no se está sumando.' : `Hay ${pending} tiempos sin completar; no se están sumando.`);
+            if (t.amount) notes.push('Si pide factura, faltan los impuestos.');
+            $('#rc-out', box).innerHTML = `
+                <div><span>Tiempo total</span><strong>${fmtMins(t.total)}${t.pack ? ` de ${t.plan.hours} h` : ''}</strong></div>
+                ${t.pack ? `<div class="calc-bar" aria-hidden="true"><i class="${t.over ? 'full' : ''}" style="width:${Math.min(100, t.total * 100 / t.limit)}%"></i></div>
+                    ${t.over ? '' : `<div><span>Le quedan</span><b>${fmtMins(t.limit - t.total)}</b></div>`}
+                    ${t.normalAmt ? `<div><span>Mensualidad</span><b>${money(t.normalAmt)}</b></div>` : ''}`
+                    : t.over ? `<div><span>${fmtMins(t.normal)} a ${money(t.rate)}</span><b>${money(t.normalAmt)}</b></div>` : ''}
+                ${t.over ? `<div class="over"><span>Se pasó ${fmtMins(t.over)} a ${money(calcNum(c.extra))}</span><b>${money(t.overAmt)}</b></div>` : ''}
+                <div class="big"><span>Total a cobrar</span><strong>${money(t.amount)}</strong></div>
+                ${notes.map(n => `<p class="small">${n}</p>`).join('')}`;
+            $('#rc-copy', box).disabled = $('#rc-wa', box).disabled = !(t.amount || (t.pack && t.total));
+        }
+
+        // Casilla única: al poner el cursor se abre la lista de doctores y ahí mismo se puede escribir otro nombre
+        function bindPicker() {
+            const input = $('#rc-spec', box), list = $('#rc-spec-list', box), wrap = input.parentNode;
+            const plain = t => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+            const shown = input.value, whoBefore = c.who;
+            let opts = [], active = -1;
+
+            function mark(n) {
+                active = n;
+                $$('[role=option]', list).forEach((o, i) => o.classList.toggle('on', i === n));
+                if (n >= 0) { input.setAttribute('aria-activedescendant', 'rc-opt-' + n); $('#rc-opt-' + n, list).scrollIntoView({ block: 'nearest' }); }
+                else input.removeAttribute('aria-activedescendant');
+            }
+            function show(filter) {
+                const text = input.value.trim(), key = filter ? plain(text) : '';
+                opts = state.specialists.filter(s => plain(s.name).includes(key)).map(s => ({ id: s.id, label: s.name }));
+                if (key && !state.specialists.some(s => plain(s.name) === key)) opts.push({ id: '', who: text, label: `Usar “${text}” (a mano)` });
+                list.innerHTML = opts.map((o, i) => `<div role="option" id="rc-opt-${i}" data-o="${i}" aria-selected="${!!o.id && o.id === c.spec}">${esc(o.label)}</div>`).join('')
+                    || '<p class="small">Escribe el nombre de quien renta.</p>';
+                list.classList.remove('hidden');
+                input.setAttribute('aria-expanded', 'true');
+                mark(-1);
+            }
+            function hide() {
+                list.classList.add('hidden');
+                input.setAttribute('aria-expanded', 'false');
+                mark(-1);
+            }
+            function pick(o) {
+                input.blur();
+                if (o.id) {
+                    if (o.id === c.spec) return;
+                    c.who = whoBefore;
+                    switchTo(o.id, c.spec ? c.month : todayMX().slice(0, 7));
+                } else if (!c.spec) { c.who = input.value = o.who; save(); }
+                else {
+                    switchTo('', c.month);
+                    if (c.spec) return; // hay una entrada en curso
+                    // Las horas que quedaron de otra persona no se mezclan con las de esta
+                    if (c.who !== o.who && calcTotals(c).total) { keepUndo('Se empezó una cuenta nueva.'); c = calcNew(); }
+                    c.who = o.who;
+                    save(); draw();
+                }
+            }
+            input.addEventListener('focus', () => { input.select(); show(false); });
+            input.addEventListener('click', () => { if (list.classList.contains('hidden')) show(false); });
+            input.addEventListener('input', () => { if (!c.spec) { c.who = input.value; save(); } show(true); });
+            input.addEventListener('blur', () => { hide(); if (c.spec) input.value = shown; });
+            // Con mouse basta pasar por encima
+            wrap.addEventListener('pointerenter', ev => { if (ev.pointerType === 'mouse' && list.classList.contains('hidden')) show(false); });
+            wrap.addEventListener('pointerleave', ev => { if (ev.pointerType === 'mouse' && document.activeElement !== input) hide(); });
+            input.addEventListener('keydown', ev => {
+                if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+                    ev.preventDefault();
+                    if (list.classList.contains('hidden')) show(false);
+                    if (opts.length) mark(ev.key === 'ArrowDown' ? (active + 1) % opts.length : (active <= 0 ? opts.length : active) - 1);
+                } else if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    const exact = opts.find(o => plain(o.label) === plain(input.value));
+                    const o = opts[active] || exact || opts.find(x => !x.id);
+                    if (o) pick(o);
+                } else if (ev.key === 'Escape') hide();
+            });
+            list.addEventListener('mousedown', ev => ev.preventDefault()); // no perder el cursor antes del clic
+            list.addEventListener('click', ev => {
+                const el = ev.target.closest('[data-o]');
+                if (el) pick(opts[Number(el.dataset.o)]);
+            });
+        }
+
+        function drawClock() {
+            const live = liveRow(), el = $('#rc-clockbar', box);
+            // En meses anteriores no se registra la hora actual
+            const show = live || !c.spec || c.month === todayMX().slice(0, 7);
+            el.className = `calc-clock ${live ? 'on' : ''} ${show ? '' : 'hidden'}`;
+            el.innerHTML = `<span id="rc-live">${live ? '' : '¿Está llegando? Registra su hora exacta.'}</span>
+                <div class="actions">${live ? '<button class="btn btn-ghost btn-sm" type="button" id="rc-unclock">Fue un error</button>' : ''}
+                <button class="btn ${live ? 'btn-bad' : 'btn-ok'}" type="button" id="rc-clock">${live ? 'Salió ahora' : 'Entró ahora'}</button></div>`;
+            $('#rc-clock', el).addEventListener('click', clock);
+            if (live) $('#rc-unclock', el).addEventListener('click', unclock);
+            tick();
+        }
+
+        function draw() {
+            const focusId = box.contains(document.activeElement) ? document.activeElement.id : '';
+            const typed = focusId === 'rc-spec' ? document.activeElement.value : null;
+            const spec = state.specialists.find(s => s.id === c.spec);
+            const plan = RENT_PLANS[c.plan] || RENT_PLANS.suelta;
+            if (spec && !c.phone && spec.phone) c.phone = digits(spec.phone);
+            const num = (f, label, attrs) => `<div class="field"><label for="rc-${f}">${label}</label><input id="rc-${f}" data-f="${f}" type="number" min="0" step="any" inputmode="decimal" value="${esc(c[f])}" ${attrs || ''}></div>`;
+            box.innerHTML = `<h2>Calculadora de horas</h2>
+                <div class="grid-2">
+                    <div class="field calc-pick"><label for="rc-spec">Quién renta</label>
+                        <input id="rc-spec" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="rc-spec-list" maxlength="80" autocomplete="off" placeholder="Elige o escribe el nombre" value="${esc(spec ? spec.name : c.who)}">
+                        <div id="rc-spec-list" class="calc-options hidden" role="listbox" aria-label="Quién renta"></div></div>
+                    ${c.spec ? `<div class="field"><label for="rc-month">Mes</label><input id="rc-month" type="month" max="${todayMX().slice(0, 7)}" value="${esc(c.month)}"></div>` : ''}
+                    <div class="field"><label for="rc-plan">Forma de cobro</label><select id="rc-plan">
+                        ${Object.entries(RENT_PLANS).map(([v, o]) => `<option value="${v}" ${v === c.plan ? 'selected' : ''}>${o.label}</option>`).join('')}</select></div>
+                    ${plan.hours ? num('fee', 'Mensualidad por cobrar', 'placeholder="Vacío si ya la pagó" aria-describedby="rc-fee-hint"') : ''}
+                    ${c.plan === 'otra' ? num('custom', 'Pesos por hora', 'placeholder="Ej. 180"') : ''}
+                </div>
+                ${plan.hours ? `<p class="small calc-msg" id="rc-fee-hint">${plan.fees} Aquí solo se suman la mensualidad que escribas y las horas que se pasen del paquete.</p>` : ''}
+                <div id="rc-clockbar"></div>
+                ${msg ? `<p class="small calc-msg" role="status">${esc(msg)} <button class="link-btn" type="button" id="rc-sync">Actualizar</button></p>` : ''}
+                ${undo ? `<p class="small calc-msg" role="status">${undo.text} <button class="link-btn" type="button" id="rc-undo">Deshacer</button></p>` : ''}
+                <div id="rc-rows">${c.rows.map(rowHtml).join('')}</div>
+                <div class="actions">
+                    <button class="btn btn-sm" type="button" data-add="range">+ Entrada y salida</button>
+                    <button class="btn btn-sm" type="button" data-add="dur">+ Horas y minutos</button>
+                </div>
+                <div class="calc-out" id="rc-out" aria-live="polite"></div>
+                <div class="actions calc-send">
+                    <button class="btn btn-wa" type="button" id="rc-wa">Enviar por WhatsApp</button>
+                    <button class="btn" type="button" id="rc-copy">Copiar</button>
+                    <button class="btn btn-ghost" type="button" id="rc-clear">Limpiar</button>
+                </div>
+                <details class="calc-more" ${more ? 'open' : ''}><summary>Más opciones: WhatsApp y tiempo extra</summary>
+                    <div class="grid-2">
+                        <div class="field"><label for="rc-phone">WhatsApp de quien renta (10 dígitos)</label><input id="rc-phone" data-f="phone" type="tel" inputmode="tel" maxlength="20" autocomplete="off" placeholder="Vacío: eliges el contacto" value="${esc(c.phone)}"></div>
+                        ${num('extra', 'Precio de la hora extra')}
+                        ${plan.hours ? '' : num('limit', 'Total de horas apartadas', `placeholder="${c.spec ? 'Vacío: usa la agenda' : 'Ej. 2'}"`)}
+                    </div></details>`;
+
+            bindPicker();
+            $('#rc-plan', box).addEventListener('change', ev => { c.plan = ev.target.value; c.fee = ''; save(); draw(); });
+            if (c.spec) $('#rc-month', box).addEventListener('change', ev => { if (/^\d{4}-\d{2}$/.test(ev.target.value) && ev.target.value <= todayMX().slice(0, 7)) switchTo(c.spec, ev.target.value); });
+            if (msg) $('#rc-sync', box).addEventListener('click', sync);
+            if (undo) $('#rc-undo', box).addEventListener('click', () => { req++; c = JSON.parse(undo.data); undo = null; open.clear(); save(); draw(); });
+            $('.calc-more', box).addEventListener('toggle', ev => { more = ev.target.open; });
+
+            $$('[data-f], [data-k]', box).forEach(el => el.addEventListener('input', () => {
+                if (el.dataset.f) c[el.dataset.f] = el.value;
+                else {
+                    const r = c.rows[Number(el.dataset.i)];
+                    r[el.dataset.k] = el.value;
+                    open.add(r); // sigue abierto aunque ya esté completo, hasta tocar Listo
+                }
+                save(); totals();
+            }));
+            $$('[data-edit]', box).forEach(b => b.addEventListener('click', () => {
+                const i = Number(b.dataset.edit), r = c.rows[i];
+                open.add(r); draw();
+                $(`#rc-${r.kind === 'range' ? 'to' : 'h'}-${i}`, box).focus();
+            }));
+            $$('[data-done]', box).forEach(b => b.addEventListener('click', () => {
+                const i = b.dataset.done;
+                open.delete(c.rows[Number(i)]); draw();
+                $(`[data-edit="${i}"]`, box).focus();
+            }));
+            $$('[data-plus]', box).forEach(b => b.addEventListener('click', () => {
+                const i = b.dataset.i, r = c.rows[Number(i)];
+                if (!r.to) { toast('Primero anota la hora de salida.', 'error'); return; }
+                const t = (toMin(r.to) + Number(b.dataset.plus)) % 1440;
+                r.to = String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+                $(`#rc-to-${i}`, box).value = r.to;
+                open.add(r); save(); totals();
+            }));
+            $$('[data-add]', box).forEach(b => b.addEventListener('click', () => {
+                const last = c.rows[c.rows.length - 1];
+                const row = calcRow(b.dataset.add);
+                if (last && last.date) row.date = last.date;
+                else if (c.spec && !row.date.startsWith(c.month)) row.date = c.month + '-01';
+                undo = null;
+                // Si el único renglón sigue vacío, se cambia en vez de agregar otro
+                if (c.rows.length === 1 && last.kind !== row.kind && !last.from && !last.to && !last.h && !last.m) c.rows = [row];
+                else c.rows.push(row);
+                save(); draw();
+                $(`#rc-${row.kind === 'range' ? 'from' : 'h'}-${c.rows.length - 1}`, box).focus();
+            }));
+            $$('[data-del]', box).forEach(b => b.addEventListener('click', () => {
+                keepUndo('Se quitó un tiempo.');
+                const [gone] = c.rows.splice(Number(b.dataset.del), 1);
+                if (gone.id) c.skip.push(gone.id);
+                if (!c.rows.length && !c.spec) c.rows.push(calcRow(gone.kind));
+                save(); draw();
+                $('#rc-undo', box).focus();
+            }));
+            $('#rc-clear', box).addEventListener('click', () => {
+                if (liveRow()) { toast(CALC_BUSY, 'error'); return; }
+                keepUndo('Se borraron los cambios de esta cuenta.');
+                req++; msg = ''; open.clear();
+                c = calcNew(c.spec, c.month);
+                save();
+                if (c.spec) sync(); else draw();
+            });
+            $('#rc-copy', box).addEventListener('click', async () => {
+                try { await navigator.clipboard.writeText(calcSummary(c)); toast('Cuenta copiada.', 'ok'); }
+                catch (e) { toast('No se pudo copiar la cuenta.', 'error'); }
+            });
+            $('#rc-wa', box).addEventListener('click', () => {
+                if (c.phone.trim() && digits(c.phone).length !== 10) { toast('Revisa el WhatsApp en Más opciones: debe tener 10 dígitos.', 'error'); return; }
+                const text = calcSummary(c);
+                window.open(waLink(c.phone, text) || 'https://wa.me/?text=' + encodeURIComponent(text), '_blank', 'noopener');
+            });
+            drawClock();
+            totals();
+            const back = focusId && document.getElementById(focusId);
+            if (back) back.focus();
+            if (typed !== null && back) back.value = typed;
+        }
+
+        draw();
+        if (c.spec) sync();
+        const timer = setInterval(() => { if (box.isConnected) tick(); else clearInterval(timer); }, 15000);
     }
 
     function rentaCard(r) {
