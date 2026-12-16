@@ -244,3 +244,49 @@ table.cal-day-grid td.blk { background: var(--gray-bg); color: var(--gray); font
   .cal-chip .nm { display: none; }
   .cal-num { font-size: .75rem; width: 1.5rem; height: 1.5rem; line-height: 1.5rem; }
 }
+
+/* ---------- Calculadora de horas de renta ---------- */
+#renta-calc .btn, #renta-calc .close-x, #renta-calc summary { min-height: 44px; }
+#renta-calc .link-btn { padding: .6rem .3rem; }
+.calc-msg { color: var(--text-light); }
+.calc-clock { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .6rem .9rem; margin-bottom: .6rem; border-radius: 12px; background: var(--surface); color: var(--text-light); font-size: .9rem; }
+.calc-clock.on { background: var(--ok-bg); color: var(--ok); font-weight: 600; }
+.calc-clock .actions { margin: 0; }
+.calc-line { display: flex; align-items: center; gap: .5rem; padding: .45rem 0; border-top: 1px solid var(--border); }
+.calc-line > div:first-child { flex: 1; min-width: 0; }
+.calc-line > div:first-child span { display: block; font-size: .82rem; color: var(--text-light); }
+.calc-row { display: grid; grid-template-columns: 1.3fr 1fr 1fr 1.1fr; gap: .5rem; align-items: end; padding: .7rem 0; border-top: 1px solid var(--border); }
+.calc-row > div { min-width: 0; }
+.calc-sub { text-align: right; font-variant-numeric: tabular-nums; }
+.calc-row .calc-sub { padding-bottom: .5rem; }
+.calc-sub strong { display: block; color: var(--teal); }
+.calc-sub span { display: block; font-size: .78rem; color: var(--text-light); }
+.calc-tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; color: var(--text-light); }
+.calc-tools [data-done] { margin-left: auto; }
+#renta-calc .close-x { min-width: 40px; color: var(--text-light); }
+.calc-out { margin-top: 1rem; padding: .9rem 1rem; border-radius: 12px; background: var(--surface); font-variant-numeric: tabular-nums; }
+.calc-out > div { display: flex; justify-content: space-between; align-items: baseline; gap: .1rem 1rem; padding: .2rem 0; }
+.calc-out .over { color: var(--warn); }
+.calc-out .big strong { font-size: 1.75rem; font-weight: 800; color: var(--teal); }
+.calc-out p { margin: .4rem 0 0; color: var(--text-light); }
+.calc-out .calc-bar { height: 8px; padding: 0; margin: .3rem 0; border-radius: 999px; background: var(--border); overflow: hidden; }
+.calc-bar i { align-self: stretch; border-radius: 999px; background: var(--teal); }
+.calc-bar i.full { background: var(--warn); }
+.calc-more { margin-top: .8rem; border-top: 1px solid var(--border); }
+.calc-more summary { display: flex; align-items: center; cursor: pointer; font-weight: 600; font-size: .9rem; color: var(--text-light); }
+.calc-more summary::before { content: '+'; margin-right: .5rem; color: var(--teal); }
+.calc-more[open] summary::before { content: '−'; }
+@media (max-width: 640px) {
+  .calc-row { grid-template-columns: 1fr 1fr; }
+  .calc-row > div:first-child { grid-column: 1 / -1; }
+  .calc-row .calc-sub { grid-column: 1 / -1; text-align: left; padding: 0; }
+  .calc-row input { min-width: 0; -webkit-appearance: none; appearance: none; min-height: 44px; }
+  .calc-line .btn-sm { padding: .35rem .6rem; }
+  .calc-send .btn-wa { flex: 1 1 100%; }
+}
+.calc-pick { position: relative; }
+.calc-options { position: absolute; z-index: 10; top: 100%; left: 0; right: 0; max-height: 260px; overflow-y: auto; padding: .3rem; border: 1px solid var(--primary); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); }
+.calc-options [role=option] { display: flex; align-items: center; min-height: 44px; padding: .4rem .7rem; border-radius: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.calc-options [role=option]:hover, .calc-options .on { background: var(--primary-light); }
+.calc-options [aria-selected=true] { color: var(--teal); font-weight: 600; }
+.calc-options p { margin: 0; padding: .6rem .7rem; color: var(--text-light); }
